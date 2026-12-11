@@ -1,0 +1,30 @@
+# Execution ledger — plan: docs/superpowers/plans/2026-11-26-mru-switching.md
+
+- Design and implementation authorized by user: resident switcher with event-driven focus tracking.
+- Automated verification explicitly authorized; do not run live desktop tests or install anything.
+- Ruling: Work in the current feat/mru-switching checkout as explicitly requested; do not create a separate worktree or commit automatically.
+- Ruling: Keep this execution ledger beside the plan instead of adding a git-ignore scratch framework.
+- Pre-flight: Task 1 invocation fields feed Task 3 lifecycle; scope is captured only by the first opening request.
+- Pre-flight: Task 2 persistent handle feeds Task 3; preserve the prototype's one-shot worker and endpoints.
+- Pre-flight: Task 4 stop protocol uses Task 1 framing and Task 3 orderly exit; stop must wait for lock release.
+- Task 1: in progress — baseline verification running; then IPC/ownership RED→GREEN.
+- Baseline: 51 switcher + 7 config tests passed outside sandbox; sandbox denies Unix socket creation.
+- Task 1 core: framing, scope forwarding, stalled clients, acknowledgements, stop/ownership tests passed. Lock inode regression observed failing before fix.
+- Task 2 core: MRU/window-state/wakeup tests and worker timeout/disconnect/shutdown tests passed (67 switcher tests total at that point).
+- Ruling: Integrate IPC into the normal entry point together with the resident host instead of temporarily teaching the retiring one-shot path the new protocol.
+- Ruling: Reuse the overlay's existing command sender with a bounded local channel drained synchronously after each update; no bridge thread or recurring receiver polling is needed.
+- Task 3: lifecycle/host tests added; implementation integrated, resolving compatibility failures before marking complete.
+- Task 4: shell lifecycle checks written; RED run pending readback.
+- Final whole-branch review: six actionable findings. Regression tests reproduced full-backlog connect hangs, stop-before-bind race, visible surface closure, missing protocol destructor, missing applet stop, and migration-before-stop data changes.
+- Fix pass: bounded nonblocking connect on every production client path; retry only undelivered Stop; retire compositor-closed overlays; destroy closed handles; async applet disable stops before config edits; move standalone migration after successful stop.
+- Scope extension required by review: applet disable is also a resident shutdown entry point; added its bounded asynchronous stop path and config-preservation test.
+- Hardware validation remains unrun: immediate reopen with deferred compositor focus, monitor hotplug, real shortcuts, and settled idle wakeups require explicit user approval.
+- Task 1: automated completion verified — bounded IPC frames/connections/acknowledgements, scope forwarding, startup retry, stable lock ownership, orderly stop. Full-backlog and stop-before-bind regressions observed RED then GREEN.
+- Task 2: automated completion verified — continuous event-driven MRU worker, stable identities, scoped snapshots, protocol destruction, wake/shutdown/deadline handling. Real decoder/worker exercised against a simulated compositor; no live connection was used.
+- Task 3: automated completion verified — fresh overlay sessions, FIFO opening/closing, one-shot timers, settings reload, modifier/empty-list guards, visible compositor closure and stale event protection.
+- Task 4: automated completion verified — both installers, shell disable/removal, asynchronous panel applet disable, legacy migration preservation, documentation.
+- Final review fixes: all six findings have regression coverage. Final full workspace suite: `cargo test --workspace --locked --offline` → 81 switcher tests and 8 applet tests passed; no test failures. Only the pre-existing proc-macro-error2 future-compatibility notice remains.
+- Final shell verification: `bash scripts/tests/resident-lifecycle.sh` → passed, including failed-stop preservation and a downloaded-controller fixture with stubbed network. Shell syntax and git whitespace checks passed.
+- No merge, push, commit, installation, shortcut edit, or live desktop test was performed. Changes remain on the requested current branch.
+- Release verification: `cargo build --release --workspace --locked --offline` → passed (exit 0), with no application warnings. Existing proc-macro-error2 future-compatibility notice is unchanged.
+- Finishing decision: preserve the requested current branch and uncommitted working changes for user review; no integration or publication was requested.

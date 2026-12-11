@@ -13,6 +13,20 @@ SHORTCUTS_DIR="$HOME/.config/cosmic/com.system76.CosmicSettings.Shortcuts"
 
 echo "Uninstalling cosmic-ext-app-switcher..."
 
+# Stop before modifying shortcuts or removing the executable. Keep this script
+# standalone so piping the published uninstaller still works.
+if [ -x "$INSTALL_DIR/$BINARY" ]; then
+    if "$INSTALL_DIR/$BINARY" --help 2>/dev/null | grep -q -- '--stop'; then
+        "$INSTALL_DIR/$BINARY" --stop
+    elif [ -S "${XDG_RUNTIME_DIR:-/tmp}/cosmic-ext-app-switcher.sock" ]; then
+        echo 'Close the older switcher overlay before uninstalling, then retry.' >&2
+        exit 1
+    fi
+elif [ -S "${XDG_RUNTIME_DIR:-/tmp}/cosmic-ext-app-switcher.sock" ]; then
+    echo 'A switcher socket remains but the control binary is missing; rebuild it and run --stop before uninstalling.' >&2
+    exit 1
+fi
+
 # ── Remove shortcut registration ──────────────────────────────────────────────
 # Matches on the RON *keys*, not on the binary path: a substring match would also delete
 # an unrelated entry that happens to mention the path, and rebuilding the whole map keeps

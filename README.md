@@ -147,7 +147,19 @@ make check-compat   # verify COSMIC environment is compatible
 
 COSMIC's compositor (`cosmic-comp`) lets you override the `WindowSwitcher` action by pointing a config file at any binary. The scripts detect the config path automatically — if COSMIC updates and moves to a new config version, it still works.
 
-Each key press launches the binary fresh. The first invocation creates a layer-shell overlay and binds a Unix socket. Subsequent presses (while the modifier is held) connect to that socket and send a `next`/`prev` signal — the running instance advances the selection and re-renders. Releasing the modifier triggers window activation via `zcosmic_toplevel_manager_v1`.
+The first shortcut starts a resident switcher and binds a Unix socket. A continuous Wayland connection receives compositor activation events and keeps windows in most-recently-used (MRU) order, including focus changes made with the mouse. Later shortcut invocations send direction, scope, and shortcut mode to the resident. They cycle the visible overlay or open a fresh overlay from the current MRU snapshot. Theme, title visibility, and the configured scope are reloaded on each opening; `--scope` overrides the configured scope for that opening.
+
+The resident sleeps until a Wayland event or socket command arrives; it does not wake on a periodic polling timer. Releasing the last held Alt/Super modifier activates the selected window through `zcosmic_toplevel_manager_v1`. Closing the overlay releases its session state while keeping the UI toolkit and focus tracker available for the next shortcut.
+
+Focus history starts with the first invocation and resets when the process restarts. Windows whose focus has not yet been observed retain compositor enumeration order. No login autostart or on-disk history is required.
+
+To stop the hidden resident without opening an overlay, run:
+
+```sh
+cosmic-ext-app-switcher --stop
+```
+
+Install, disable, and uninstall commands stop it before replacing or removing the executable. Shortcut clients report an error if the resident does not acknowledge a request within one second. A lost Wayland connection or a stalled opening/teardown causes the resident to exit, letting the next shortcut start fresh. If `--stop` reports a hung instance, identify its PID with your process monitor, terminate that instance, and retry. A stale socket is recovered only after obtaining the instance lock. After a compositor restart, invoke the shortcut again to start a new connection and rebuild history.
 
 **Wayland protocols used:**
 - `zcosmic_toplevel_info_v1` — enumerate open windows
@@ -163,9 +175,14 @@ These are COSMIC-specific or privileged, and a COSMIC update could remove or cha
 ```
 src/                 # the switcher binary
   main.rs            # entry point: flags, IPC check, then launch app
-  app.rs             # libcosmic Application: state machine, socket subscription
+  app.rs             # overlay rendering and per-session input handling
+  resident.rs        # resident host: async IPC, worker events, one-shot deadlines
+  session.rs         # overlay lifecycle and ordered opening/closing commands
+  ipc.rs             # bounded invocation protocol, acknowledgements, ownership
+  mru.rs             # focus history keyed by stable window identities
+  wake.rs            # command queue with a coalescing socket wakeup
   ui.rs              # horizontal icon strip view
-  wayland.rs         # background thread: enumerate toplevels, activate window, --check-compat
+  wayland.rs         # continuous focus tracker, snapshots, activation, --check-compat
   icons.rs           # app_id → icon name via .desktop file lookup
 applet/              # panel applet (settings popup) and its desktop, icon and metainfo files
 config/              # switcher-config crate: themes and scope, shared by both binaries

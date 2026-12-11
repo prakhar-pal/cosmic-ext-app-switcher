@@ -21,6 +21,7 @@ build:
 	cargo build --release --workspace
 
 install: build
+	@"$(SWITCHER_BIN)" --stop
 	@mkdir -p $(INSTALL_DIR) $(APPS_DIR) $(ICONS_DIR)
 	install -Dm755 $(SWITCHER_BIN) $(INSTALL_DIR)/$(SWITCHER)
 	install -Dm755 $(APPLET_BIN) $(INSTALL_DIR)/$(APPLET)
@@ -45,7 +46,7 @@ enable:
 	@bash scripts/enable.sh
 
 disable:
-	@bash scripts/disable.sh
+	@INSTALL_DIR="$(INSTALL_DIR)" SWITCHER_CONTROL="$(abspath $(SWITCHER_BIN))" bash scripts/disable.sh
 
 status:
 	@bash scripts/status.sh

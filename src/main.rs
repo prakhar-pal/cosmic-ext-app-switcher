@@ -3,13 +3,16 @@ mod icons;
 mod ui;
 mod wayland;
 mod prototype;
+mod ipc;
+mod mru;
+mod wake;
+mod session;
+mod resident;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
-use std::io::Write;
-use std::os::unix::net::UnixStream;
 use cosmic::cosmic_config::ConfigGet;
-use switcher_config::{Theme, WorkspaceScope, APP_ID, CONFIG_VERSION};
+use switcher_config::{WorkspaceScope, APP_ID, CONFIG_VERSION};
 
 
 pub fn socket_path() -> std::path::PathBuf {
@@ -24,7 +27,6 @@ pub fn lock_path() -> std::path::PathBuf {
 
 pub struct InstanceLock {
     file: std::fs::File,
-    path: std::path::PathBuf,
 }
 
 impl InstanceLock {
@@ -45,7 +47,7 @@ impl InstanceLock {
             return Err(std::io::Error::last_os_error());
         }
 
-        Ok(InstanceLock { file, path })
+        Ok(InstanceLock { file })
     }
 }
 
@@ -55,7 +57,7 @@ impl Drop for InstanceLock {
         unsafe {
             libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
-        let _ = std::fs::remove_file(&self.path);
+        // Keep the inode stable: unlinking lets another process lock a different file.
     }
 }
 
@@ -92,6 +94,10 @@ pub struct Args {
     /// Report whether the compositor offers the Wayland interfaces the switcher needs, then exit
     #[arg(long, default_value_t = false)]
     pub check_compat: bool,
+
+    /// Stop the resident switcher without opening an overlay
+    #[arg(long, conflicts_with_all = ["prototype_mode", "check_compat", "scope", "reverse", "shortcut"])]
+    pub stop: bool,
 }
 
 /// The scopes offered on the command line, named for what users see.
@@ -156,66 +162,65 @@ fn main() -> Result<()> {
         return check_compat();
     }
 
-    // If a switcher is already running, signal it to cycle and exit.
-    let cmd = if args.reverse { b"prev" as &[u8] } else { b"next" as &[u8] };
-    if let Ok(mut s) = UnixStream::connect(socket_path()) {
-        let _ = s.write_all(cmd);
-        return Ok(());
+    if args.stop {
+        return ipc::stop(&socket_path(), &lock_path()).context("could not stop resident switcher");
     }
-
-    // Ensure only one instance runs at a time.
-    let _instance_lock = match InstanceLock::try_acquire(lock_path()) {
-        Ok(lock) => lock,
-        Err(_) => {
-            // Another instance holds the lock. Retry connecting to its socket in case
-            // it was still binding when we checked above.
-            for _ in 0..10 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                if let Ok(mut s) = UnixStream::connect(socket_path()) {
-                    let _ = s.write_all(cmd);
-                    return Ok(());
+    let invocation = ipc::Invocation { reverse: args.reverse, scope: args.scope, shortcut: args.shortcut };
+    let command = ipc::Command::Invoke(invocation);
+    match ipc::request(&socket_path(), command) {
+        Ok(()) => return Ok(()),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {},
+        Err(e) => return Err(e).context("cannot connect to switcher socket"),
+    }
+    let mut owner = match ipc::Owner::bind(socket_path(), lock_path()) {
+        Ok(owner) => owner,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            // Retry only connection establishment: an acknowledged or uncertain
+            // invocation is never delivered twice.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while std::time::Instant::now() < deadline {
+                if let Ok(stream) = ipc::connect(&socket_path()) {
+                    return ipc::request_stream(stream, command).context("resident switcher did not handle invocation");
                 }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            log::warn!("another instance of cosmic-ext-app-switcher is already live; exiting");
-            return Ok(());
+            anyhow::bail!("another switcher owns the lock but is not responding; close an old overlay or stop the unresponsive instance and retry");
         }
+        Err(e) => return Err(e).context("cannot bind switcher socket"),
     };
-
-    // We are the only instance. Clean up any stale socket from a crash, then
-    // immediately bind the listener so subsequent rapid invocations can connect
-    // and queue without spawning duplicate switcher instances.
-    let _ = std::fs::remove_file(socket_path());
-    let _cleaner = SocketCleaner(socket_path());
-    let listener = match std::os::unix::net::UnixListener::bind(socket_path()) {
-        Ok(l) => {
-            let _ = l.set_nonblocking(true);
-            Some(l)
-        }
-        Err(e) => {
-            log::warn!("could not pre-bind socket at {:?}: {e}", socket_path());
-            None
-        }
-    };
-
-    let theme = load::<Theme>("theme");
-    // A --scope on the command line beats the applet's setting, so one binding can list
-    // every window while another lists only this monitor's (#7).
-    let scope = args.scope.map_or_else(|| load("workspace_scope"), WorkspaceScope::from);
-    let (toplevels, cmd_tx, join_handle) = wayland::spawn_wayland_thread(scope)?;
-    if toplevels.is_empty() {
-        drop(cmd_tx);
-        let _ = join_handle.join();
-        return Ok(());
-    }
-
-    let run_res = app::run(toplevels, args.reverse, args.shortcut, cmd_tx, theme, listener, load::<bool>("hide_title"));
-    let _ = join_handle.join();
-    run_res
+    let mut worker = wayland::spawn_persistent_wayland_thread()?;
+    let result = resident::run(&mut owner, invocation, &mut worker);
+    let _ = worker.commands.shutdown();
+    worker.join();
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_is_explicit_and_cannot_accidentally_invoke_a_switch() {
+        assert!(Args::parse_from(["switcher", "--stop"]).stop);
+        for flags in [["--stop", "--reverse"], ["--stop", "--prototype-daemon"], ["--stop", "--check-compat"]] {
+            assert!(Args::try_parse_from(["switcher", flags[0], flags[1]]).is_err());
+        }
+    }
+
+    #[test]
+    fn instance_lock_keeps_the_same_inode_between_owners() {
+        use std::os::unix::fs::MetadataExt;
+        let path = std::env::temp_dir().join(format!("mru-inode-{}", std::process::id()));
+        let first = InstanceLock::try_acquire(path.clone()).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        drop(first);
+        assert!(path.exists(), "unlinking allows concurrent owners to lock different inodes");
+        let second = InstanceLock::try_acquire(path.clone()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        assert!(InstanceLock::try_acquire(path.clone()).is_err());
+        drop(second);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn second_instance_lock_fails_while_first_is_held() {

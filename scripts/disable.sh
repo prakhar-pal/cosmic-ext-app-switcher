@@ -6,6 +6,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/shortcut-config.sh
 . "$SCRIPT_DIR/shortcut-config.sh"
 
+# Also retire a hidden resident when shortcut config is absent/already disabled.
+bash "$SCRIPT_DIR/stop-resident.sh"
+
 set +e
 CONFIG=$("$SCRIPT_DIR/find-config.sh")
 rc=$?

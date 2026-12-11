@@ -32,12 +32,13 @@ switcher-config = { path = "config" }
 
 wayland-client = "0.31"
 
-tokio      = { version = "1", features = ["net", "io-util"] }
+tokio      = { version = "1", features = ["net", "io-util", "sync", "time", "rt"] }
 clap       = { version = "4", features = ["derive"] }
 anyhow     = "1"
 log        = "0.4"
 env_logger = "0.11"
 libc       = "0.2"
+rustix     = { version = "1.1.4", features = ["event", "net"] }
 
 [profile.release]
 strip     = true
