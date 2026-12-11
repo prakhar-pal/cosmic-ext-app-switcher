@@ -45,19 +45,6 @@ if ! command -v cosmic-comp &>/dev/null && [ ! -d "$HOME/.config/cosmic" ]; then
     exit 1
 fi
 
-# ── Migrate from old binary name ─────────────────────────────────────────────
-OLD_BINARY="cosmic-app-switcher"
-if [ -f "$INSTALL_DIR/$OLD_BINARY" ]; then
-    echo "Migrating from $OLD_BINARY to $BINARY..."
-    rm -f "$INSTALL_DIR/$OLD_BINARY"
-    MIGCONF=$(find "$SHORTCUTS_DIR" -name "system_actions" 2>/dev/null | sort -V | tail -1 || true)
-    if [ -n "$MIGCONF" ] && grep -q "$OLD_BINARY" "$MIGCONF" 2>/dev/null; then
-        MFTMP=$(mktemp)
-        grep -v "$OLD_BINARY" "$MIGCONF" > "$MFTMP"
-        mv "$MFTMP" "$MIGCONF"
-    fi
-fi
-
 # ── Fetch latest release asset URLs ──────────────────────────────────────────
 echo "Fetching latest release..."
 if command -v curl &>/dev/null; then
@@ -104,6 +91,30 @@ if command -v curl &>/dev/null; then
 else
     wget -qO "$TMPFILE" "$SWITCHER_URL"
 fi
+chmod 755 "$TMPFILE"
+# Use the downloaded version as controller: the installed version may predate
+# --stop. It waits for resident ownership release before executable replacement.
+if "$TMPFILE" --help 2>/dev/null | grep -q -- '--stop'; then
+    "$TMPFILE" --stop
+elif [ -x "$INSTALL_DIR/$BINARY" ] && "$INSTALL_DIR/$BINARY" --help 2>/dev/null | grep -q -- '--stop'; then
+    "$INSTALL_DIR/$BINARY" --stop
+elif [ -S "${XDG_RUNTIME_DIR:-/tmp}/cosmic-ext-app-switcher.sock" ]; then
+    echo 'Close the older switcher overlay before installing, then retry.' >&2
+    exit 1
+fi
+# ── Migrate from old binary name ─────────────────────────────────────────────
+OLD_BINARY="cosmic-app-switcher"
+if [ -f "$INSTALL_DIR/$OLD_BINARY" ]; then
+    echo "Migrating from $OLD_BINARY to $BINARY..."
+    rm -f "$INSTALL_DIR/$OLD_BINARY"
+    MIGCONF=$(find "$SHORTCUTS_DIR" -name "system_actions" 2>/dev/null | sort -V | tail -1 || true)
+    if [ -n "$MIGCONF" ] && grep -q "$OLD_BINARY" "$MIGCONF" 2>/dev/null; then
+        MFTMP=$(mktemp)
+        grep -v "$OLD_BINARY" "$MIGCONF" > "$MFTMP"
+        mv "$MFTMP" "$MIGCONF"
+    fi
+fi
+
 install -m755 "$TMPFILE" "$INSTALL_DIR/$BINARY"
 echo "Installed: $INSTALL_DIR/$BINARY"
 

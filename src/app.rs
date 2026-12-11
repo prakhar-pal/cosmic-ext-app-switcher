@@ -1,57 +1,33 @@
-use anyhow::Result;
 use std::sync::mpsc;
 use cosmic::{
-    app::{Application, Core, Settings, Task},
+    app::Task,
     iced::{
-        self,
-        event,
         keyboard::{self, key::Named},
         window::Id as WindowId,
-        Event, Subscription,
     },
     iced::platform_specific::shell::wayland::commands::layer_surface::{
         Anchor, KeyboardInteractivity, Layer, get_layer_surface, destroy_layer_surface,
     },
     iced::platform_specific::runtime::wayland::layer_surface::SctkLayerSurfaceSettings,
-    Element,
 };
 use crate::wayland::{ActivateCommand, ToplevelEntry};
 use switcher_config::{Theme, ThemeValues};
 
 pub const INACTIVITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-#[derive(Clone)]
-pub struct SharedListener(pub std::sync::Arc<std::sync::Mutex<Option<std::os::unix::net::UnixListener>>>);
-
-impl std::hash::Hash for SharedListener {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::sync::Arc::as_ptr(&self.0).hash(state);
-    }
-}
-
-impl PartialEq for SharedListener {
-    fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for SharedListener {}
-
 pub struct AppSwitcher {
-    core:              Core,
     pub toplevels:     Vec<ToplevelEntry>,
     pub selected:      usize,
     cmd_tx:            mpsc::SyncSender<ActivateCommand>,
     super_held:        bool,
     alt_held:          bool,
-    modifiers: keyboard::Modifiers,
-    initial_shortcut: bool,
+    modifiers:         keyboard::Modifiers,
+    initial_shortcut:  bool,
     pending_activation: Option<std::time::Instant>,
     surface_id:        WindowId,
     pub theme:         ThemeValues,
     pub hide_title:    bool,
     pub visuals:       Vec<crate::icons::AppVisual>,
-    listener:          SharedListener,
     pub last_activity: std::time::Instant,
 }
 
@@ -66,26 +42,15 @@ pub enum Message {
     Tick(std::time::Instant),
 }
 
-impl Application for AppSwitcher {
-    type Executor = cosmic::executor::Default;
-    type Flags    = (
-        Vec<ToplevelEntry>,
-        bool,
-        bool,
-        mpsc::SyncSender<ActivateCommand>,
-        Theme,
-        Option<std::os::unix::net::UnixListener>,
-        bool,
-    );
-    type Message  = Message;
-
-    const APP_ID: &'static str = "io.github.cosmic-ext-app-switcher";
-
-    fn core(&self) -> &Core { &self.core }
-    fn core_mut(&mut self) -> &mut Core { &mut self.core }
-
-    fn init(core: Core, flags: Self::Flags) -> (Self, Task<Message>) {
-        let (toplevels, reverse, shortcut, cmd_tx, theme_preset, listener_opt, hide_title) = flags;
+impl AppSwitcher {
+    pub(crate) fn new(
+        toplevels: Vec<ToplevelEntry>,
+        reverse: bool,
+        shortcut: bool,
+        cmd_tx: mpsc::SyncSender<ActivateCommand>,
+        theme_preset: Theme,
+        hide_title: bool,
+    ) -> (Self, Task<Message>) {
         let n = toplevels.len();
         let selected = if reverse {
             n.saturating_sub(1)
@@ -112,7 +77,6 @@ impl Application for AppSwitcher {
 
         (
             AppSwitcher {
-                core,
                 toplevels,
                 selected,
                 cmd_tx,
@@ -125,192 +89,123 @@ impl Application for AppSwitcher {
                 theme,
                 hide_title,
                 visuals,
-                listener: SharedListener(std::sync::Arc::new(std::sync::Mutex::new(listener_opt))),
                 last_activity: std::time::Instant::now(),
             },
             layer_task,
         )
     }
 
-    fn update(&mut self, msg: Message) -> Task<Message> {
-        self.update_session(msg, false)
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        let key_sub = event::listen_with(|event, _status, _window| {
-            match event {
-                Event::Keyboard(ke) => Some(Message::KeyEvent(ke)),
-                Event::Window(iced::window::Event::Unfocused) => Some(Message::Cancel),
-                _ => None,
-            }
-        });
-
-        // Listen on the Unix socket for cycle commands from subsequent binary invocations.
-        let socket_sub = {
-            use cosmic::iced::futures::SinkExt;
-            Subscription::run_with(self.listener.clone(), |shared| {
-                let listener_arc = shared.0.clone();
-                cosmic::iced::stream::channel(16, move |mut tx: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
-                    use tokio::io::AsyncReadExt;
-                    let tokio_listener = if let Some(std_listener) = listener_arc.lock().ok().and_then(|mut guard| guard.take()) {
-                        tokio::net::UnixListener::from_std(std_listener).ok()
-                    } else {
-                        None
-                    };
-
-                    let listener = match tokio_listener {
-                        Some(l) => l,
-                        None => match tokio::net::UnixListener::bind(crate::socket_path()) {
-                            Ok(l) => l,
-                            Err(e) => {
-                                log::error!("failed to bind switcher socket at {:?}: {e}", crate::socket_path());
-                                std::future::pending::<()>().await;
-                                unreachable!()
-                            }
-                        }
-                    };
-                    loop {
-                        if let Ok((mut stream, _)) = listener.accept().await {
-                            let mut buf = Vec::new();
-                            let _ = stream.read_to_end(&mut buf).await;
-                            let msg = match buf.as_slice() {
-                                b"next" => Message::SelectNext,
-                                b"prev" => Message::SelectPrev,
-                                _ => continue,
-                            };
-                            let _ = tx.send(msg).await;
-                        }
-                    }
-                })
-            })
-        };
-
-        let timer_sub = cosmic::iced::time::every(std::time::Duration::from_millis(20)).map(Message::Tick);
-
-        Subscription::batch([key_sub, socket_sub, timer_sub])
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        crate::ui::view(self)
-    }
-
-    fn view_window(&self, _id: WindowId) -> Element<'_, Message> {
-        crate::ui::view(self)
-    }
-}
-
-impl AppSwitcher {
-    pub(crate) fn update_session(&mut self, msg: Message, persistent: bool) -> Task<Message> {
+    pub(crate) fn update(&mut self, msg: Message) -> Task<Message> {
         let n = self.toplevels.len();
+        if n == 0 && !matches!(&msg, Message::Cancel | Message::KeyEvent(_)) {
+            return Task::none();
+        }
         match msg {
             Message::SelectNext => {
                 self.last_activity = std::time::Instant::now();
-                if self.pending_activation.is_some() { self.pending_activation = Some(self.last_activity + std::time::Duration::from_millis(100)); }
+                if self.pending_activation.is_some() {
+                    self.pending_activation = Some(self.last_activity + std::time::Duration::from_millis(100));
+                }
                 self.selected = (self.selected + 1) % n;
             }
             Message::SelectPrev => {
                 self.last_activity = std::time::Instant::now();
-                if self.pending_activation.is_some() { self.pending_activation = Some(self.last_activity + std::time::Duration::from_millis(100)); }
+                if self.pending_activation.is_some() {
+                    self.pending_activation = Some(self.last_activity + std::time::Duration::from_millis(100));
+                }
                 self.selected = (self.selected + n - 1) % n;
             }
             Message::SelectIndex(i) => {
                 self.last_activity = std::time::Instant::now();
-                self.selected = i;
+                if i < n {
+                    self.selected = i;
+                }
             }
             Message::Tick(now) => {
                 if self.pending_activation.is_some_and(|deadline| now >= deadline) {
                     self.pending_activation = None;
-                    return self.update_session(Message::Activate, persistent);
+                    return self.update(Message::Activate);
                 }
                 if !self.initial_shortcut && self.modifiers.is_empty() && now.duration_since(self.last_activity) >= INACTIVITY_TIMEOUT {
                     log::info!("Inactivity timeout expired; activating selected window");
-                    return self.update_session(Message::Activate, persistent);
+                    return self.update(Message::Activate);
                 }
             }
             Message::Activate => {
+                let Some(selected) = self.toplevels.get(self.selected) else { return Task::none(); };
                 self.cmd_tx
-                    .send(ActivateCommand::Activate(self.toplevels[self.selected].handle_key))
+                    .send(ActivateCommand::Activate(selected.handle_key))
                     .ok();
-                if persistent { self.toplevels.clear(); }
-                return Task::batch([
-                    destroy_layer_surface(self.surface_id),
-                    if persistent { Task::none() } else { iced::exit() },
-                ]);
+                self.toplevels.clear();
+                return destroy_layer_surface(self.surface_id);
             }
             Message::Cancel => {
                 self.cmd_tx.send(ActivateCommand::Cancel).ok();
-                if persistent { self.toplevels.clear(); }
-                return Task::batch([
-                    destroy_layer_surface(self.surface_id),
-                    if persistent { Task::none() } else { iced::exit() },
-                ]);
+                self.toplevels.clear();
+                return destroy_layer_surface(self.surface_id);
             }
             Message::KeyEvent(ke) => {
                 self.last_activity = std::time::Instant::now();
                 match ke {
-                keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                    self.modifiers = modifiers;
-                    if modifiers.logo() {
-                        self.super_held = true;
-                    }
-                    if modifiers.alt() {
-                        self.alt_held = true;
-                    }
-                    match key {
-                        iced::keyboard::Key::Named(Named::Tab) => {
-                            return self.update_session(if modifiers.shift() {
-                                Message::SelectPrev
-                            } else {
-                                Message::SelectNext
-                            }, persistent);
+                    keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                        self.modifiers = modifiers;
+                        if modifiers.logo() {
+                            self.super_held = true;
                         }
-                        iced::keyboard::Key::Named(Named::Escape) => {
-                            return self.update_session(Message::Cancel, persistent);
+                        if modifiers.alt() {
+                            self.alt_held = true;
                         }
-                        iced::keyboard::Key::Named(Named::Enter) => {
-                            return self.update_session(Message::Activate, persistent);
+                        match key {
+                            cosmic::iced::keyboard::Key::Named(Named::Tab) => {
+                                return self.update(if modifiers.shift() {
+                                    Message::SelectPrev
+                                } else {
+                                    Message::SelectNext
+                                });
+                            }
+                            cosmic::iced::keyboard::Key::Named(Named::Escape) => {
+                                return self.update(Message::Cancel);
+                            }
+                            cosmic::iced::keyboard::Key::Named(Named::Enter) => {
+                                return self.update(Message::Activate);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
+                    keyboard::Event::ModifiersChanged(mods) => {
+                        self.modifiers = mods;
+                        if mods.alt() || mods.logo() {
+                            self.pending_activation = None;
+                        }
+                        let first = std::mem::take(&mut self.initial_shortcut);
+                        if first && !mods.alt() && !mods.logo() {
+                            self.pending_activation = Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
+                        }
+                        let activate = (self.super_held || self.alt_held) && !mods.logo() && !mods.alt();
+                        self.super_held = mods.logo();
+                        self.alt_held = mods.alt();
+                        if activate {
+                            return self.update(Message::Activate);
+                        }
+                    }
+                    _ => {}
                 }
-                keyboard::Event::ModifiersChanged(mods) => {
-                    self.modifiers = mods;
-                    if mods.alt() || mods.logo() { self.pending_activation = None; }
-                    let first = std::mem::take(&mut self.initial_shortcut);
-                    if first && !mods.alt() && !mods.logo() {
-                        self.pending_activation = Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
-                    }
-                    let activate = (self.super_held && !mods.logo())
-                        || (self.alt_held && !mods.alt());
-                    self.super_held = mods.logo();
-                    self.alt_held = mods.alt();
-                    if activate {
-                        return self.update_session(Message::Activate, persistent);
-                    }
-                }
-                _ => {}
             }
         }
-    }
-    Task::none()
+        Task::none()
     }
 
+
+    pub(crate) fn view(&self) -> cosmic::Element<'_, Message> {
+        crate::ui::view(self)
+    }
 
     pub(crate) fn surface_id(&self) -> WindowId { self.surface_id }
-}
 
-pub fn run(
-    toplevels: Vec<ToplevelEntry>,
-    reverse: bool,
-    shortcut: bool,
-    cmd_tx: mpsc::SyncSender<ActivateCommand>,
-    theme: Theme,
-    listener: Option<std::os::unix::net::UnixListener>,
-    hide_title: bool,
-) -> Result<()> {
-    let settings = Settings::default().no_main_window(true);
-    cosmic::app::run::<AppSwitcher>(settings, (toplevels, reverse, shortcut, cmd_tx, theme, listener, hide_title))
-        .map_err(|e| anyhow::anyhow!("{e:?}"))
+    pub(crate) fn next_deadline(&self) -> Option<std::time::Instant> {
+        let idle = (!self.initial_shortcut && self.modifiers.is_empty()).then_some(self.last_activity + INACTIVITY_TIMEOUT);
+        self.pending_activation.into_iter().chain(idle).min()
+    }
 }
 
 #[cfg(test)]
@@ -318,17 +213,50 @@ mod tests {
     use super::*;
     use cosmic::iced::keyboard::{self, key::Named, Modifiers};
 
+    #[test]
+    fn releasing_one_switching_modifier_does_not_activate_while_the_other_is_held() {
+        let (mut app, rx) = switcher_for_test(true, 1);
+        let _ = app.update(Message::KeyEvent(keyboard::Event::ModifiersChanged(Modifiers::ALT | Modifiers::LOGO)));
+        let _ = app.update(Message::KeyEvent(keyboard::Event::ModifiersChanged(Modifiers::ALT)));
+        assert!(rx.try_recv().is_err());
+        let _ = app.update(Message::KeyEvent(keyboard::Event::ModifiersChanged(Modifiers::empty())));
+        assert_eq!(rx.try_recv().unwrap(), ActivateCommand::Activate(1));
+    }
+
+    #[test]
+    fn empty_persistent_overlay_ignores_late_cycles_and_activation() {
+        let (mut app, rx) = switcher_for_test(true, 1);
+        app.toplevels.clear();
+        for message in [Message::SelectNext, Message::SelectPrev, Message::Activate, Message::SelectIndex(99)] {
+            let _ = app.update(message);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn one_shot_deadlines_follow_quick_release_and_direct_launch_activity() {
+        let (mut shortcut, _rx) = switcher_for_test(true, 1);
+        assert_eq!(shortcut.next_deadline(), None);
+        let _ = shortcut.update(Message::KeyEvent(keyboard::Event::ModifiersChanged(Modifiers::empty())));
+        assert_eq!(shortcut.next_deadline(), shortcut.pending_activation);
+        let _ = shortcut.update(Message::KeyEvent(keyboard::Event::ModifiersChanged(Modifiers::ALT)));
+        assert_eq!(shortcut.next_deadline(), None);
+        let (mut direct, _rx) = switcher_for_test(false, 1);
+        assert_eq!(direct.next_deadline(), Some(direct.last_activity + INACTIVITY_TIMEOUT));
+        let _ = direct.update(Message::SelectNext);
+        assert_eq!(direct.next_deadline(), Some(direct.last_activity + INACTIVITY_TIMEOUT));
+    }
+
     fn switcher_for_test(shortcut: bool, selected: usize) -> (AppSwitcher, mpsc::Receiver<ActivateCommand>) {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel(4);
         let toplevels = (0..3).map(|i| ToplevelEntry {
             app_id: i.to_string(), title: i.to_string(), handle_key: i,
         }).collect();
         (AppSwitcher {
-            core: Core::default(), toplevels, selected, cmd_tx,
+            toplevels, selected, cmd_tx,
             super_held: false, alt_held: false, modifiers: Modifiers::empty(),
             initial_shortcut: shortcut, pending_activation: None, surface_id: WindowId::unique(),
             theme: Theme::Dark.values(), hide_title: false, visuals: vec![],
-            listener: SharedListener(std::sync::Arc::new(std::sync::Mutex::new(None))),
             last_activity: std::time::Instant::now(),
         }, cmd_rx)
     }
@@ -339,11 +267,11 @@ mod tests {
             let (mut app, rx) = switcher_for_test(true, 1);
             assert!(!app.alt_held && !app.super_held);
             assert!(app.modifiers.is_empty() && app.pending_activation.is_none());
-            let _ = app.update_session(Message::KeyEvent(keyboard::Event::ModifiersChanged(Modifiers::empty())), true);
+            let _ = app.update(Message::KeyEvent(keyboard::Event::ModifiersChanged(Modifiers::empty())));
             let deadline = app.pending_activation.unwrap();
-            let _ = app.update_session(Message::Tick(deadline - std::time::Duration::from_millis(1)), true);
+            let _ = app.update(Message::Tick(deadline - std::time::Duration::from_millis(1)));
             assert!(rx.try_recv().is_err());
-            let _ = app.update_session(Message::Tick(deadline), true);
+            let _ = app.update(Message::Tick(deadline));
             assert!(matches!(rx.try_recv(), Ok(ActivateCommand::Activate(1))));
             assert!(rx.try_recv().is_err());
             assert!(app.toplevels.is_empty());
@@ -353,7 +281,7 @@ mod tests {
     #[test]
     fn persistent_cancel_closes_session() {
         let (mut app, rx) = switcher_for_test(true, 1);
-        let _ = app.update_session(Message::Cancel, true);
+        let _ = app.update(Message::Cancel);
         assert!(matches!(rx.try_recv(), Ok(ActivateCommand::Cancel)));
         assert!(app.toplevels.is_empty());
     }
@@ -435,7 +363,6 @@ mod tests {
             handle_key: 7,
         }];
         let mut app = AppSwitcher {
-            core: Core::default(),
             toplevels,
             selected: 0,
             cmd_tx,
@@ -448,7 +375,6 @@ mod tests {
             theme: Theme::Dark.values(),
             hide_title: false,
             visuals: vec![],
-            listener: SharedListener(std::sync::Arc::new(std::sync::Mutex::new(None))),
             last_activity: std::time::Instant::now() - INACTIVITY_TIMEOUT - std::time::Duration::from_secs(1),
         };
 
@@ -468,7 +394,6 @@ mod tests {
             ToplevelEntry { app_id: "b".into(), title: "B".into(), handle_key: 2 },
         ];
         let mut app = AppSwitcher {
-            core: Core::default(),
             toplevels,
             selected: 0,
             cmd_tx,
@@ -481,7 +406,6 @@ mod tests {
             theme: Theme::Dark.values(),
             hide_title: false,
             visuals: vec![],
-            listener: SharedListener(std::sync::Arc::new(std::sync::Mutex::new(None))),
             last_activity: std::time::Instant::now() - INACTIVITY_TIMEOUT,
         };
 
@@ -504,7 +428,6 @@ mod tests {
             handle_key: 42,
         }];
         let mut app = AppSwitcher {
-            core: Core::default(),
             toplevels,
             selected: 0,
             cmd_tx,
@@ -517,7 +440,6 @@ mod tests {
             theme: Theme::Dark.values(),
             hide_title: false,
             visuals: vec![],
-            listener: SharedListener(std::sync::Arc::new(std::sync::Mutex::new(None))),
             last_activity: std::time::Instant::now(),
         };
 
@@ -554,7 +476,6 @@ mod tests {
             handle_key: 10,
         }];
         let mut app = AppSwitcher {
-            core: Core::default(),
             toplevels,
             selected: 0,
             cmd_tx,
@@ -567,7 +488,6 @@ mod tests {
             theme: Theme::Dark.values(),
             hide_title: false,
             visuals: vec![],
-            listener: SharedListener(std::sync::Arc::new(std::sync::Mutex::new(None))),
             last_activity: std::time::Instant::now(),
         };
 
@@ -598,7 +518,6 @@ mod tests {
     fn cancel_message_sends_cancel_command() {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel(1);
         let mut app = AppSwitcher {
-            core: Core::default(),
             toplevels: vec![],
             selected: 0,
             cmd_tx,
@@ -611,7 +530,6 @@ mod tests {
             theme: Theme::Dark.values(),
             hide_title: false,
             visuals: vec![],
-            listener: SharedListener(std::sync::Arc::new(std::sync::Mutex::new(None))),
             last_activity: std::time::Instant::now(),
         };
 
@@ -626,7 +544,6 @@ mod tests {
     fn escape_key_sends_cancel_command() {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel(1);
         let mut app = AppSwitcher {
-            core: Core::default(),
             toplevels: vec![],
             selected: 0,
             cmd_tx,
@@ -639,7 +556,6 @@ mod tests {
             theme: Theme::Dark.values(),
             hide_title: false,
             visuals: vec![],
-            listener: SharedListener(std::sync::Arc::new(std::sync::Mutex::new(None))),
             last_activity: std::time::Instant::now(),
         };
 
@@ -668,7 +584,6 @@ mod tests {
             handle_key: 7,
         }];
         let mut app = AppSwitcher {
-            core: Core::default(),
             toplevels,
             selected: 0,
             cmd_tx,
@@ -681,7 +596,6 @@ mod tests {
             theme: Theme::Dark.values(),
             hide_title: false,
             visuals: vec![],
-            listener: SharedListener(std::sync::Arc::new(std::sync::Mutex::new(None))),
             last_activity: std::time::Instant::now(),
         };
 
@@ -710,7 +624,6 @@ mod tests {
             ToplevelEntry { app_id: "c".into(), title: "C".into(), handle_key: 3 },
         ];
         let mut app = AppSwitcher {
-            core: Core::default(),
             toplevels,
             selected: 0,
             cmd_tx,
@@ -723,7 +636,6 @@ mod tests {
             theme: Theme::Dark.values(),
             hide_title: false,
             visuals: vec![],
-            listener: SharedListener(std::sync::Arc::new(std::sync::Mutex::new(None))),
             last_activity: std::time::Instant::now(),
         };
 

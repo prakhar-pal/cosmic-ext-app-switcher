@@ -894,7 +894,7 @@ impl Daemon {
             return Task::none();
         };
         let task = overlay
-            .update_session(message, true)
+            .update(message)
             .map(move |action| map_overlay_action(generation, action));
         if overlay.toplevels.is_empty() {
             self.finish();
@@ -1006,9 +1006,13 @@ impl Application for Daemon {
                             if let Some(selected) =
                                 self.lifecycle.snapshot(generation, windows.len())
                             {
-                                let (mut overlay, task) = AppSwitcher::init(
-                                    Core::default(),
-                                    (windows, false, true, sender, theme, None, hide_title),
+                                let (mut overlay, task) = AppSwitcher::new(
+                                    windows,
+                                    false,
+                                    true,
+                                    sender,
+                                    theme,
+                                    hide_title,
                                 );
                                 overlay.selected = selected;
                                 log::info!(

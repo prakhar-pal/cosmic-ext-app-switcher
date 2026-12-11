@@ -22,12 +22,17 @@ make install                 # builds + installs to ~/.local/bin/ + enables shor
 
 ## Architecture
 
-**Two-process design**: cosmic-comp launches a fresh binary on every Super+Tab keypress.
+**Resident switcher with short-lived clients**: the first shortcut owns the socket
+and instance lock; subsequent shortcut processes send an acknowledged invocation.
 
-- First invocation: binds Unix socket at `/tmp/cosmic-ext-app-switcher.sock`, shows layer-shell overlay
-- Subsequent Tab presses (Super still held): new binary connects to socket, sends `"next"`/`"prev"`, exits
-- Running instance receives message via iced Subscription, updates selection, re-renders
-- Super release → `ModifiersChanged(logo=false)` → activate selected window
+- Socket: `$XDG_RUNTIME_DIR/cosmic-ext-app-switcher.sock` (fallback `/tmp`). Keep the lock-file inode across ownership changes; only the owner removes stale sockets.
+- IPC carries direction, optional scope override, and shortcut mode. Scope belongs to the opening request; further presses cycle that fixed snapshot.
+- One continuous Wayland worker assigns stable window keys and updates MRU from compositor activation events, including mouse focus changes. Unseen windows retain protocol order; history resets on restart.
+- The worker blocks on Wayland readiness and a command wakeup socket using safe rustix poll. No periodic production timer; active operations and overlay input use one-shot deadlines.
+- `resident.rs` owns the worker/listener and fresh overlays; `session.rs` queues every cycle during opening/closing and rejects stale generations/surface events. Reload theme, hide-title, and saved scope per opening.
+- Releasing the last held Alt/Super activates; ordinary close keeps the process alive. A worker failure or 2 s initialization/snapshot/teardown timeout exits it so the next shortcut can restart.
+- `--stop` does not open an overlay. Clients wait for lock release before reporting shutdown complete; upgrades/disable/removal stop the resident first. An unresponsive owner is an actionable error, never a reason to delete a live socket or kill by process-name pattern.
+- The experimental `--prototype-*` path retains separate endpoints, a one-shot worker per opening, and its original benchmark instrumentation. Its polling is not the production design.
 
 **Two Wayland connections**: libcosmic manages its own `wl_display` for rendering. A background thread holds a separate connection for `zcosmic_toplevel_info_v1` and `zcosmic_toplevel_manager_v1`.
 
@@ -60,6 +65,7 @@ default `System(WindowSwitcher)` binding for those keys. The shipped originals a
 - `libcosmic` (git, pop-os/libcosmic, rev `417923f`) — features: `wayland`, `tokio`, `winit`, `multi-window`
 - `cosmic-protocols` (git, pop-os/cosmic-protocols, rev `c253ec1`) — `zcosmic_toplevel_*` protocol bindings
 - `tokio` — async socket listener in subscription
+- `rustix` — safe fd readiness waits for the continuous Wayland worker
 - `freedesktop-desktop-entry` — `.desktop` file parsing for icon names
 
 Keep the revs above in sync with `Cargo.toml`/`Cargo.lock` — check both when bumping.

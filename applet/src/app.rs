@@ -23,6 +23,7 @@ pub struct AppletApp {
     config_handler:      Option<cosmic::cosmic_config::Config>,
     shortcut_configured: bool,
     shortcut_error:      Option<String>,
+    shortcut_busy:       bool,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +34,7 @@ pub enum Message {
     SetScope(WorkspaceScope),
     SetHideTitle(bool),
     ToggleShortcut(bool),
+    ShortcutFinished(bool, Result<(), String>),
 }
 
 // ---------------------------------------------------------------------------
@@ -152,15 +154,78 @@ fn write_shortcut_map(path: &std::path::Path, content: String) -> Result<(), Str
 }
 
 fn do_unregister_shortcut() -> Result<(), String> {
-    let path = match shortcuts_config_path() {
-        Some(p) => p,
-        None => return Ok(()),
+    let path = shortcuts_config_path();
+    unregister_shortcut_in(path.as_deref(), stop_resident)
+}
+
+fn unregister_shortcut_in(
+    path: Option<&std::path::Path>,
+    stop: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    stop()?;
+    let Some(path) = path else {
+        return Ok(());
     };
     if !path.exists() {
         return Ok(());
     }
-    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    write_shortcut_map(&path, rebuild_shortcut_map(Some(&content), None))
+    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    write_shortcut_map(path, rebuild_shortcut_map(Some(&content), None))
+}
+
+fn stop_resident() -> Result<(), String> {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let mut command = if std::env::var("FLATPAK_ID").is_ok() {
+        let mut command = Command::new("flatpak");
+        command.args(["run", "--command=cosmic-ext-app-switcher", APPLET_ID]);
+        command
+    } else {
+        let binary = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join(".local/bin/cosmic-ext-app-switcher");
+        if !binary.exists() {
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "/tmp".into());
+            return if runtime.join("cosmic-ext-app-switcher.sock").exists() {
+                Err(
+                    "Switcher's control binary is missing; rebuild it and stop the resident first"
+                        .into(),
+                )
+            } else {
+                Ok(())
+            };
+        }
+        Command::new(binary)
+    };
+    let mut child = command
+        .arg("--stop")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not stop switcher: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            let output = child.wait_with_output().map_err(|e| e.to_string())?;
+            return if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Could not stop switcher: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Switcher stop timed out; shortcuts were preserved".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn do_register_shortcut() -> Result<(), String> {
@@ -225,6 +290,7 @@ impl Application for AppletApp {
                 config_handler,
                 shortcut_configured: shortcut_is_configured(),
                 shortcut_error: None,
+                shortcut_busy: false,
             },
             Task::none(),
         )
@@ -279,11 +345,14 @@ impl Application for AppletApp {
                 self.hide_title = hide;
             }
             Message::ToggleShortcut(enable) => {
-                let result = if enable {
-                    do_register_shortcut()
-                } else {
-                    do_unregister_shortcut()
-                };
+                if self.shortcut_busy { return Task::none(); }
+                self.shortcut_busy = true;
+                let (tx, rx) = cosmic::iced::futures::channel::oneshot::channel();
+                std::thread::spawn(move || { let _ = tx.send(if enable { do_register_shortcut() } else { do_unregister_shortcut() }); });
+                return Task::perform(async move { rx.await.unwrap_or_else(|_| Err("Shortcut worker stopped".into())) }, move |result| cosmic::Action::App(Message::ShortcutFinished(enable, result)));
+            }
+            Message::ShortcutFinished(enable, result) => {
+                self.shortcut_busy = false;
                 match result {
                     Ok(()) => {
                         self.shortcut_configured = enable;
@@ -437,6 +506,23 @@ mod tests {
     use super::{rebuild_shortcut_map, register_shortcut_in, shortcuts_config_path_in};
 
     const CMD: &str = "/home/u/.local/bin/cosmic-ext-app-switcher";
+
+    #[test]
+    fn disable_stops_resident_even_without_config_and_preserves_config_on_stop_error() {
+        let called = std::cell::Cell::new(false);
+        super::unregister_shortcut_in(None, || { called.set(true); Ok(()) }).unwrap();
+        assert!(called.get());
+        let dir = std::env::temp_dir().join(format!("mru-applet-disable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap(); let path = dir.join("system_actions");
+        let content = "{\n WindowSwitcher: \"switcher\",\n Terminal: \"terminal\",\n}\n";
+        std::fs::write(&path, content).unwrap();
+        assert!(super::unregister_shortcut_in(Some(&path), || Err("stop failed".into())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        super::unregister_shortcut_in(Some(&path), || Ok(())).unwrap();
+        let content = std::fs::read_to_string(path).unwrap();
+        assert!(!content.contains("WindowSwitcher")); assert!(content.contains("Terminal"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn registration_repairs_stale_reverse_action() {
